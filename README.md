@@ -15,19 +15,57 @@ If you are on Windows, run it through WSL2 or another Linux environment.
 cargo test
 ```
 
-4. Start the server with the sample config:
+4. Run the end-to-end check script from Linux or WSL:
+
+```bash
+bash scripts/e2e.sh
+```
+
+On Windows, you can launch the same check through WSL from PowerShell:
+
+```powershell
+.\scripts\e2e.ps1
+```
+
+5. Start the server with the sample config:
 
 ```bash
 cargo run -- config/example.conf
 ```
 
-5. In another terminal, send a request to the server:
+6. In another terminal, send a request to the server:
 
 ```bash
 curl -v http://127.0.0.1:8080/
 ```
 
-6. If you want to test another route or port, edit `config/example.conf` and rerun the server.
+7. Test CGI output:
+
+```bash
+curl -v "http://127.0.0.1:8080/hello.py?name=test"
+```
+
+8. Test file upload with POST:
+
+```bash
+curl -v -X POST --data "hello world" http://127.0.0.1:8080/upload.txt
+```
+
+9. Test file deletion:
+
+```bash
+curl -v -X DELETE http://127.0.0.1:8080/upload.txt
+```
+
+10. If you want to test another route or port, edit `config/example.conf` and rerun the server.
+
+## What To Expect
+
+- `GET /` should return the HTML homepage from [public/index.html](public/index.html).
+- `GET /hello.py` should execute the CGI script in [public/hello.py](public/hello.py).
+- `POST /upload.txt` should create or overwrite a file in the document root.
+- `DELETE /upload.txt` should remove that file if it exists.
+- Invalid requests should return the matching custom error page from the `errors/` directory.
 
 ## Configuration format
 

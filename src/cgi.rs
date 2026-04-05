@@ -13,6 +13,7 @@ pub fn run_python(
     query_string: &str,
     headers: &HashMap<String, String>,
     body: &[u8],
+    keep_alive: bool,
 ) -> io::Result<Vec<u8>> {
     let mut command = Command::new(interpreter);
     command.arg(script);
@@ -36,10 +37,10 @@ pub fn run_python(
     }
 
     let output = child.wait_with_output()?;
-    Ok(render_cgi_output(&output.stdout))
+    Ok(render_cgi_output(&output.stdout, keep_alive))
 }
 
-fn render_cgi_output(output: &[u8]) -> Vec<u8> {
+fn render_cgi_output(output: &[u8], keep_alive: bool) -> Vec<u8> {
     if output.starts_with(b"HTTP/") {
         return output.to_vec();
     }
@@ -66,7 +67,7 @@ fn render_cgi_output(output: &[u8]) -> Vec<u8> {
         response_headers.push(("Content-Type".to_string(), "text/html; charset=utf-8".to_string()));
     }
 
-    build_response(status, response_headers, body.to_vec())
+    build_response(status, response_headers, body.to_vec(), keep_alive)
 }
 
 fn split_headers_body(output: &[u8]) -> (String, &[u8]) {
@@ -81,4 +82,37 @@ fn split_headers_body(output: &[u8]) -> (String, &[u8]) {
     }
 
     (String::new(), output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wraps_plain_cgi_output() {
+        let output = b"Content-Type: text/plain\r\nStatus: 201 Created\r\n\r\ncreated";
+        let response = render_cgi_output(output, false);
+        let response_text = String::from_utf8(response).unwrap();
+        assert!(response_text.starts_with("HTTP/1.1 201 Created"));
+        assert!(response_text.contains("Connection: close"));
+        assert!(response_text.contains("created"));
+    }
+
+    #[test]
+    fn defaults_cgi_content_type() {
+        let output = b"Status: 200 OK\r\n\r\nbody";
+        let response = render_cgi_output(output, true);
+        let response_text = String::from_utf8(response).unwrap();
+        assert!(response_text.contains("Content-Type: text/html; charset=utf-8"));
+        assert!(response_text.contains("Connection: keep-alive"));
+    }
+
+    #[test]
+    fn preserves_body_only_output() {
+        let output = b"plain body";
+        let response = render_cgi_output(output, true);
+        let response_text = String::from_utf8(response).unwrap();
+        assert!(response_text.starts_with("HTTP/1.1 200 OK"));
+        assert!(response_text.ends_with("plain body"));
+    }
 }

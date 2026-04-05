@@ -129,8 +129,12 @@ fn parse_config(content: &str) -> io::Result<Config> {
 
         if let Some(path) = line.strip_prefix("[route ") {
             let path = path.strip_suffix(']').ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid route section"))?;
+            let path = path.trim();
+            if path.is_empty() || !path.starts_with('/') {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid route path"));
+            }
             let server = current_server.as_mut().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "route outside server"))?;
-            server.routes.push(RouteConfig::new(path.trim().to_string()));
+            server.routes.push(RouteConfig::new(path.to_string()));
             current_route_index = Some(server.routes.len() - 1);
             continue;
         }
@@ -156,7 +160,12 @@ fn parse_config(content: &str) -> io::Result<Config> {
     }
 
     if let Some(server) = current_server.take() {
+        validate_server(&server)?;
         config.servers.push(server);
+    }
+
+    for server in &config.servers {
+        validate_server(server)?;
     }
 
     if config.servers.is_empty() {
@@ -164,6 +173,20 @@ fn parse_config(content: &str) -> io::Result<Config> {
     }
 
     Ok(config)
+}
+
+fn validate_server(server: &ServerConfig) -> io::Result<()> {
+    if server.ports.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "server requires at least one port"));
+    }
+
+    for route in &server.routes {
+        if !route.path.starts_with('/') {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "route paths must start with /"));
+        }
+    }
+
+    Ok(())
 }
 
 fn apply_server_key(server: &mut ServerConfig, key: &str, value: &str) -> io::Result<()> {
@@ -215,6 +238,7 @@ fn apply_route_key(route: &mut RouteConfig, key: &str, value: &str) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn parses_default_config_when_empty() {
@@ -248,5 +272,42 @@ mod tests {
         assert_eq!(route.methods.len(), 2);
         assert_eq!(route.default_file.as_deref(), Some("index.html"));
         assert_eq!(route.redirect.as_deref(), Some("/new"));
+    }
+
+    #[test]
+    fn loads_example_config_file() {
+        let config = Config::from_file(Path::new("config/example.conf")).unwrap();
+        assert_eq!(config.servers.len(), 1);
+        assert_eq!(config.servers[0].ports, vec![8080, 8081]);
+        assert_eq!(config.servers[0].routes[0].default_file.as_deref(), Some("index.html"));
+    }
+
+    #[test]
+    fn rejects_route_without_leading_slash() {
+        let error = parse_config(
+            r#"
+            [server]
+            ports=8080
+
+            [route files]
+            methods=GET
+            "#,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn rejects_server_without_ports() {
+        let error = parse_config(
+            r#"
+            [server]
+            server_name=localhost
+            "#,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 }

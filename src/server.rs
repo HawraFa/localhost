@@ -209,15 +209,24 @@ fn handle_readable(
         match parse_request(&connection.read_buffer[consumed..], max_body_size) {
             Ok(Some((request, size))) => {
                 consumed += size;
-                if request
+                let keep_alive = !request
                     .headers
                     .get("connection")
                     .map(|value| value.eq_ignore_ascii_case("close"))
-                    .unwrap_or(false)
-                {
+                    .unwrap_or(false);
+                if !keep_alive {
                     connection.close_after_write = true;
                 }
-                let response = dispatch_request(servers, &connection.server_indices, request, sessions)?;
+                let fallback_server = servers
+                    .get(*connection.server_indices.first().unwrap_or(&0))
+                    .unwrap_or(&servers[0]);
+                let response = match dispatch_request(servers, &connection.server_indices, request, keep_alive, sessions) {
+                    Ok(response) => response,
+                    Err(_) => {
+                        connection.close_after_write = true;
+                        make_error_response(fallback_server, 500, false)
+                    }
+                };
                 connection.write_buffer.extend_from_slice(&response);
                 update_interest(epoll_fd, connection)?;
             }
@@ -226,7 +235,7 @@ fn handle_readable(
                 let fallback_server = servers
                     .get(*connection.server_indices.first().unwrap_or(&0))
                     .unwrap_or(&servers[0]);
-                connection.write_buffer = make_error_response(fallback_server, 400);
+                connection.write_buffer = make_error_response(fallback_server, 400, false);
                 connection.close_after_write = true;
                 update_interest(epoll_fd, connection)?;
                 break;
@@ -235,7 +244,7 @@ fn handle_readable(
                 let fallback_server = servers
                     .get(*connection.server_indices.first().unwrap_or(&0))
                     .unwrap_or(&servers[0]);
-                connection.write_buffer = make_error_response(fallback_server, 413);
+                connection.write_buffer = make_error_response(fallback_server, 413, false);
                 connection.close_after_write = true;
                 update_interest(epoll_fd, connection)?;
                 break;
@@ -274,17 +283,18 @@ fn dispatch_request(
     servers: &[ServerConfig],
     server_indices: &[usize],
     request: Request,
+    keep_alive: bool,
     sessions: &mut HashMap<String, Session>,
 ) -> io::Result<Vec<u8>> {
     let server = select_server(servers, server_indices, request.headers.get("host").map(String::as_str)).unwrap_or_else(|| &servers[0]);
 
     if request.version != "HTTP/1.1" {
-        return Ok(make_error_response(server, 400));
+        return Ok(make_error_response(server, 400, false));
     }
 
     let route = match resolve_route(server, &request.target) {
         Some(route) => route,
-        None => return Ok(make_error_response(server, 404)),
+        None => return Ok(make_error_response(server, 404, keep_alive)),
     };
 
     if !route.methods.iter().any(|method| method.as_str() == request.method.as_str()) {
@@ -293,6 +303,7 @@ fn dispatch_request(
             405,
             vec![("Allow".to_string(), allow), ("Content-Type".to_string(), "text/html; charset=utf-8".to_string())],
             error_body(server, 405),
+            keep_alive,
         ));
     }
 
@@ -321,8 +332,8 @@ fn dispatch_request(
     let response = match request.method {
         HttpMethod::Get | HttpMethod::Head => serve_get(server, route, &request.target, request.method == HttpMethod::Head, &request, sessions)?,
         HttpMethod::Post => serve_post(server, route, &request.target, &request)?,
-        HttpMethod::Delete => serve_delete(server, route, &request.target)?,
-        _ => make_error_response(server, 405),
+        HttpMethod::Delete => serve_delete(server, route, &request.target, &request)?,
+        _ => make_error_response(server, 405, keep_alive),
     };
 
     if let Some(cookie) = new_session_cookie {
@@ -341,8 +352,14 @@ fn serve_get(
     request: &Request,
     sessions: &HashMap<String, Session>,
 ) -> io::Result<Vec<u8>> {
+    let keep_alive = !request
+        .headers
+        .get("connection")
+        .map(|value| value.eq_ignore_ascii_case("close"))
+        .unwrap_or(false);
+
     if let Some(redirect) = &route.redirect {
-        return Ok(build_response(301, vec![("Location".to_string(), redirect.clone())], Vec::new()));
+        return Ok(build_response(301, vec![("Location".to_string(), redirect.clone())], Vec::new(), keep_alive));
     }
 
     let resolved = resolve_path(server, route, target);
@@ -362,10 +379,11 @@ fn serve_get(
                 200,
                 vec![("Content-Type".to_string(), "text/html; charset=utf-8".to_string())],
                 response_body,
+                keep_alive,
             ));
         }
 
-        return Ok(make_error_response(server, 403));
+        return Ok(make_error_response(server, 403, keep_alive));
     }
 
     if let Some(interpreter) = route.cgi.iter().find_map(|(extension, interpreter)| {
@@ -375,15 +393,20 @@ fn serve_get(
             .filter(|candidate| candidate == &extension.trim_start_matches('.'))
             .map(|_| interpreter)
     }) {
-        let output = cgi::run_python(
+        let path_info = request.target.split('?').next().unwrap_or("");
+        let output = match cgi::run_python(
             interpreter,
             &resolved,
             request.method.as_str(),
-            target,
+            path_info,
             request.target.split_once('?').map(|(_, query)| query).unwrap_or(""),
             &request.headers,
             &request.body,
-        )?;
+            keep_alive,
+        ) {
+            Ok(output) => output,
+            Err(_) => return Ok(make_error_response(server, 500, keep_alive)),
+        };
         return Ok(output);
     }
 
@@ -396,28 +419,41 @@ fn serve_file(
     _route: &RouteConfig,
     path: &Path,
     head_only: bool,
-    _request: &Request,
+    request: &Request,
     _sessions: &HashMap<String, Session>,
 ) -> io::Result<Vec<u8>> {
+    let keep_alive = !request
+        .headers
+        .get("connection")
+        .map(|value| value.eq_ignore_ascii_case("close"))
+        .unwrap_or(false);
+
     let body = match filesystem::read_file(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(make_error_response(server, 404)),
-        Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(make_error_response(server, 403)),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(make_error_response(server, 404, keep_alive)),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(make_error_response(server, 403, keep_alive)),
         Err(error) => return Err(error),
     };
 
     let response_body = if head_only { Vec::new() } else { body };
     Ok(build_response(
-        200,
+        200, 
         vec![("Content-Type".to_string(), filesystem::guess_content_type(path).to_string())],
         response_body,
+        keep_alive,
     ))
 }
 
 #[cfg(unix)]
 fn serve_post(server: &ServerConfig, route: &RouteConfig, target: &str, request: &Request) -> io::Result<Vec<u8>> {
+    let keep_alive = !request
+        .headers
+        .get("connection")
+        .map(|value| value.eq_ignore_ascii_case("close"))
+        .unwrap_or(false);
+
     if request.body.len() > server.client_max_body_size {
-        return Ok(make_error_response(server, 413));
+        return Ok(make_error_response(server, 413, keep_alive));
     }
 
     let resolved = resolve_path(server, route, target);
@@ -426,29 +462,37 @@ fn serve_post(server: &ServerConfig, route: &RouteConfig, target: &str, request:
         let path = resolved.join(filename);
         filesystem::write_file(&path, &request.body)?;
         return Ok(build_response(
-            201,
+            201, 
             vec![("Content-Type".to_string(), "text/plain; charset=utf-8".to_string())],
             b"Created".to_vec(),
+            keep_alive,
         ));
     }
 
     filesystem::write_file(&resolved, &request.body)?;
     Ok(build_response(
-        201,
+        201, 
         vec![("Content-Type".to_string(), "text/plain; charset=utf-8".to_string())],
         b"Created".to_vec(),
+        keep_alive,
     ))
 }
 
 #[cfg(unix)]
-fn serve_delete(server: &ServerConfig, route: &RouteConfig, target: &str) -> io::Result<Vec<u8>> {
+fn serve_delete(server: &ServerConfig, route: &RouteConfig, target: &str, request: &Request) -> io::Result<Vec<u8>> {
+    let keep_alive = !request
+        .headers
+        .get("connection")
+        .map(|value| value.eq_ignore_ascii_case("close"))
+        .unwrap_or(false);
+
     let resolved = resolve_path(server, route, target);
     if !resolved.exists() {
-        return Ok(make_error_response(server, 404));
+        return Ok(make_error_response(server, 404, keep_alive));
     }
 
     filesystem::remove_path(&resolved)?;
-    Ok(build_response(204, Vec::new(), Vec::new()))
+    Ok(build_response(204, Vec::new(), Vec::new(), keep_alive))
 }
 
 #[cfg(unix)]
@@ -518,11 +562,12 @@ fn error_body(server: &ServerConfig, status: u16) -> Vec<u8> {
 }
 
 #[cfg(unix)]
-fn make_error_response(server: &ServerConfig, status: u16) -> Vec<u8> {
+fn make_error_response(server: &ServerConfig, status: u16, keep_alive: bool) -> Vec<u8> {
     build_response(
-        status,
+        status, 
         vec![("Content-Type".to_string(), "text/html; charset=utf-8".to_string())],
         error_body(server, status),
+        keep_alive,
     )
 }
 
@@ -606,6 +651,8 @@ fn sweep_timed_out_connections(epoll_fd: i32, connections: &mut HashMap<std::os:
 mod tests {
     use super::*;
     use crate::config::{Config, RouteConfig, ServerConfig};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn resolves_path_inside_root() {
@@ -669,5 +716,93 @@ mod tests {
 
         let selected = select_server(&servers, &[0, 1], Some("app.local:8080")).unwrap();
         assert_eq!(selected.server_name, "app.local");
+    }
+
+    #[test]
+    fn falls_back_to_first_server_when_host_does_not_match() {
+        let servers = vec![
+            ServerConfig {
+                address: "127.0.0.1".to_string(),
+                ports: vec![8080],
+                server_name: "default.local".to_string(),
+                root: PathBuf::from("public"),
+                error_pages: HashMap::new(),
+                client_max_body_size: 1024,
+                routes: vec![],
+            },
+            ServerConfig {
+                address: "127.0.0.1".to_string(),
+                ports: vec![8080],
+                server_name: "app.local".to_string(),
+                root: PathBuf::from("app"),
+                error_pages: HashMap::new(),
+                client_max_body_size: 2048,
+                routes: vec![],
+            },
+        ];
+
+        let selected = select_server(&servers, &[0, 1], Some("unknown.local:8080")).unwrap();
+        assert_eq!(selected.server_name, "default.local");
+    }
+
+    #[test]
+    fn picks_most_specific_route() {
+        let server = ServerConfig {
+            address: "127.0.0.1".to_string(),
+            ports: vec![8080],
+            server_name: "localhost".to_string(),
+            root: PathBuf::from("public"),
+            error_pages: HashMap::new(),
+            client_max_body_size: 1024,
+            routes: vec![
+                RouteConfig {
+                    path: "/".to_string(),
+                    methods: vec![HttpMethod::Get],
+                    root: Some(PathBuf::from("public")),
+                    index: Some("index.html".to_string()),
+                    autoindex: false,
+                    redirect: None,
+                    cgi: HashMap::new(),
+                    default_file: Some("index.html".to_string()),
+                },
+                RouteConfig {
+                    path: "/files".to_string(),
+                    methods: vec![HttpMethod::Get],
+                    root: Some(PathBuf::from("files")),
+                    index: None,
+                    autoindex: false,
+                    redirect: None,
+                    cgi: HashMap::new(),
+                    default_file: None,
+                },
+            ],
+        };
+
+        let route = resolve_route(&server, "/files/test.txt").unwrap();
+        assert_eq!(route.path, "/files");
+    }
+
+    #[test]
+    fn loads_custom_error_page() {
+        let unique_suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time before unix epoch")
+            .as_nanos();
+        let temp_path = std::env::temp_dir().join(format!("localhost-error-{unique_suffix}.html"));
+        fs::write(&temp_path, "custom error page").unwrap();
+
+        let server = ServerConfig {
+            address: "127.0.0.1".to_string(),
+            ports: vec![8080],
+            server_name: "localhost".to_string(),
+            root: PathBuf::from("public"),
+            error_pages: HashMap::from([(404, temp_path.clone())]),
+            client_max_body_size: 1024,
+            routes: vec![],
+        };
+
+        let body = error_body(&server, 404);
+        assert_eq!(String::from_utf8(body).unwrap(), "custom error page");
+        let _ = fs::remove_file(temp_path);
     }
 }

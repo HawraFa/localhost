@@ -73,9 +73,21 @@ pub fn status_reason(status: u16) -> &'static str {
     }
 }
 
-pub fn build_response(status: u16, mut headers: Vec<(String, String)>, body: Vec<u8>) -> Vec<u8> {
+pub fn build_response(
+    status: u16,
+    mut headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    keep_alive: bool,
+) -> Vec<u8> {
     headers.push(("Content-Length".to_string(), body.len().to_string()));
-    headers.push(("Connection".to_string(), "keep-alive".to_string()));
+    headers.push((
+        "Connection".to_string(),
+        if keep_alive {
+            "keep-alive".to_string()
+        } else {
+            "close".to_string()
+        },
+    ));
 
     let mut response = format!("HTTP/1.1 {} {}\r\n", status, status_reason(status)).into_bytes();
     for (name, value) in headers {
@@ -94,6 +106,7 @@ pub fn build_text_response(status: u16, body: &str) -> Vec<u8> {
         status,
         vec![("Content-Type".to_string(), "text/html; charset=utf-8".to_string())],
         body.as_bytes().to_vec(),
+        true,
     )
 }
 
@@ -252,5 +265,31 @@ mod tests {
         let request = b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 6\r\n\r\nabcdef";
         let error = parse_request(request, 4).unwrap_err();
         assert_eq!(error, ParseError::PayloadTooLarge);
+    }
+
+    #[test]
+    fn builds_keep_alive_response() {
+        let response = build_response(
+            200,
+            vec![("Content-Type".to_string(), "text/plain".to_string())],
+            b"ok".to_vec(),
+            true,
+        );
+
+        let response_text = String::from_utf8(response).unwrap();
+        assert!(response_text.contains("Connection: keep-alive"));
+    }
+
+    #[test]
+    fn builds_close_response() {
+        let response = build_response(
+            200,
+            vec![("Content-Type".to_string(), "text/plain".to_string())],
+            b"ok".to_vec(),
+            false,
+        );
+
+        let response_text = String::from_utf8(response).unwrap();
+        assert!(response_text.contains("Connection: close"));
     }
 }
