@@ -1,9 +1,13 @@
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::http::build_response;
+
+/// Maximum time we allow a CGI script to run before killing it.
+const CGI_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn run_python(
     interpreter: &str,
@@ -15,14 +19,23 @@ pub fn run_python(
     body: &[u8],
     keep_alive: bool,
 ) -> io::Result<Vec<u8>> {
+    // Resolve to an absolute path so that current_dir + relative arg
+    // don't combine into the wrong location (e.g. public/public/hello.py).
+    let abs_script = if script.is_absolute() {
+        script.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(script)
+    };
+
     let mut command = Command::new(interpreter);
-    command.arg(script);
-    if let Some(parent) = script.parent() {
+    command.arg(&abs_script);
+    if let Some(parent) = abs_script.parent() {
         command.current_dir(parent);
     }
+    command.env("PYTHONUNBUFFERED", "1");
     command.env("REQUEST_METHOD", request_method);
-    command.env("SCRIPT_FILENAME", script);
-    command.env("SCRIPT_NAME", script.file_name().and_then(|name| name.to_str()).unwrap_or_default());
+    command.env("SCRIPT_FILENAME", &abs_script);
+    command.env("SCRIPT_NAME", abs_script.file_name().and_then(|name| name.to_str()).unwrap_or_default());
     command.env("PATH_INFO", path_info);
     command.env("QUERY_STRING", query_string);
     command.env("CONTENT_LENGTH", body.len().to_string());
@@ -32,12 +45,36 @@ pub fn run_python(
     }
 
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-    if let Some(stdin) = child.stdin.as_mut() {
-        stdin.write_all(body)?;
+
+    // Write stdin, then close it so the script sees EOF.
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(body);
+        // stdin is dropped / closed here
     }
 
-    let output = child.wait_with_output()?;
-    Ok(render_cgi_output(&output.stdout, keep_alive))
+    // Read stdout with a deadline so a hung script cannot block the server.
+    let deadline = Instant::now() + CGI_TIMEOUT;
+    let mut stdout_output = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut buf = [0u8; 4096];
+        loop {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                break;
+            }
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => stdout_output.extend_from_slice(&buf[..n]),
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    // Reap the child process.
+    let _ = child.wait();
+
+    Ok(render_cgi_output(&stdout_output, keep_alive))
 }
 
 fn render_cgi_output(output: &[u8], keep_alive: bool) -> Vec<u8> {

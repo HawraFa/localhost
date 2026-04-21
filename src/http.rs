@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum HttpMethod {
@@ -88,6 +89,8 @@ pub fn build_response(
             "close".to_string()
         },
     ));
+    headers.push(("Date".to_string(), http_date_now()));
+    headers.push(("Server".to_string(), "localhost/1.0".to_string()));
 
     let mut response = format!("HTTP/1.1 {} {}\r\n", status, status_reason(status)).into_bytes();
     for (name, value) in headers {
@@ -99,6 +102,50 @@ pub fn build_response(
     response.extend_from_slice(b"\r\n");
     response.extend_from_slice(&body);
     response
+}
+
+pub fn http_date_now() -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    // Days since epoch (Thu Jan 1 1970)
+    let days_since_epoch = secs / 86400;
+    let dow = DAYS[((days_since_epoch + 4) % 7) as usize];
+
+    let time_of_day = secs % 86400;
+    let h = time_of_day / 3600;
+    let m = (time_of_day % 3600) / 60;
+    let s = time_of_day % 60;
+
+    // Gregorian calendar calculation
+    let mut year = 1970u32;
+    let mut remaining_days = days_since_epoch as u32;
+    loop {
+        let days_in_year = if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 366 } else { 365 };
+        if remaining_days < days_in_year {
+            break;
+        }
+        remaining_days -= days_in_year;
+        year += 1;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = [31u32, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut month = 0usize;
+    for (i, &dim) in days_in_month.iter().enumerate() {
+        if remaining_days < dim {
+            month = i;
+            break;
+        }
+        remaining_days -= dim;
+    }
+    let day = remaining_days + 1;
+
+    format!("{dow}, {day:02} {} {year} {h:02}:{m:02}:{s:02} GMT", MONTHS[month])
 }
 
 pub fn build_text_response(status: u16, body: &str) -> Vec<u8> {

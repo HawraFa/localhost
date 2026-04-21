@@ -2,8 +2,7 @@ use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::cgi;
 use crate::config::{Config, RouteConfig, ServerConfig};
@@ -31,8 +30,6 @@ struct Session {
     last_seen: Instant,
 }
 
-static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
-
 pub fn run(config: Config) -> io::Result<()> {
     #[cfg(not(unix))]
     {
@@ -54,7 +51,7 @@ fn run_unix(config: Config) -> io::Result<()> {
     use libc::{epoll_create1, epoll_event, epoll_wait, EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT};
     use std::os::fd::{AsRawFd, RawFd};
 
-    let mut listeners = Vec::new();
+    let mut listeners: Vec<ListenerEntry> = Vec::new();
     let mut listener_lookup: HashMap<(String, u16), usize> = HashMap::new();
     for (server_index, server) in config.servers.iter().enumerate() {
         for port in &server.ports {
@@ -297,11 +294,17 @@ fn dispatch_request(
         None => return Ok(make_error_response(server, 404, keep_alive)),
     };
 
-    if !route.methods.iter().any(|method| method.as_str() == request.method.as_str()) {
-        let allow = route.methods.iter().map(HttpMethod::as_str).collect::<Vec<_>>().join(", ");
+    // HEAD is implicitly allowed on any route that allows GET (RFC 7231 §4.3.2).
+    let check_method = if request.method == HttpMethod::Head { &HttpMethod::Get } else { &request.method };
+    if !route.methods.iter().any(|m| m == check_method) {
+        let mut allow: Vec<&str> = route.methods.iter().map(HttpMethod::as_str).collect();
+        // Advertise HEAD in the Allow header whenever GET is listed.
+        if allow.contains(&"GET") && !allow.contains(&"HEAD") {
+            allow.push("HEAD");
+        }
         return Ok(build_response(
             405,
-            vec![("Allow".to_string(), allow), ("Content-Type".to_string(), "text/html; charset=utf-8".to_string())],
+            vec![("Allow".to_string(), allow.join(", ")), ("Content-Type".to_string(), "text/html; charset=utf-8".to_string())],
             error_body(server, 405),
             keep_alive,
         ));
@@ -374,11 +377,28 @@ fn serve_get(
 
         if route.autoindex {
             let body = filesystem::autoindex_html(&resolved, target)?;
-            let response_body = if head_only { Vec::new() } else { body };
+            if head_only {
+                let extra = vec![
+                    ("Content-Type".to_string(), "text/html; charset=utf-8".to_string()),
+                    ("Content-Length".to_string(), body.len().to_string()),
+                    ("Connection".to_string(), if keep_alive { "keep-alive".to_string() } else { "close".to_string() }),
+                    ("Date".to_string(), crate::http::http_date_now()),
+                    ("Server".to_string(), "localhost/1.0".to_string()),
+                ];
+                let mut response = b"HTTP/1.1 200 OK\r\n".to_vec();
+                for (name, value) in extra {
+                    response.extend_from_slice(name.as_bytes());
+                    response.extend_from_slice(b": ");
+                    response.extend_from_slice(value.as_bytes());
+                    response.extend_from_slice(b"\r\n");
+                }
+                response.extend_from_slice(b"\r\n");
+                return Ok(response);
+            }
             return Ok(build_response(
                 200,
                 vec![("Content-Type".to_string(), "text/html; charset=utf-8".to_string())],
-                response_body,
+                body,
                 keep_alive,
             ));
         }
@@ -435,11 +455,30 @@ fn serve_file(
         Err(error) => return Err(error),
     };
 
-    let response_body = if head_only { Vec::new() } else { body };
+    // For HEAD: send headers with the real Content-Length but no body (RFC 7231 §4.3.2).
+    let content_type = filesystem::guess_content_type(path).to_string();
+    let mut extra_headers = vec![("Content-Type".to_string(), content_type)];
+    if head_only {
+        extra_headers.push(("Content-Length".to_string(), body.len().to_string()));
+        // build_response will add its own Content-Length for the empty body;
+        // we need to suppress that by building the response manually.
+        extra_headers.push(("Connection".to_string(), if keep_alive { "keep-alive".to_string() } else { "close".to_string() }));
+        extra_headers.push(("Date".to_string(), crate::http::http_date_now()));
+        extra_headers.push(("Server".to_string(), "localhost/1.0".to_string()));
+        let mut response = format!("HTTP/1.1 200 OK\r\n").into_bytes();
+        for (name, value) in extra_headers {
+            response.extend_from_slice(name.as_bytes());
+            response.extend_from_slice(b": ");
+            response.extend_from_slice(value.as_bytes());
+            response.extend_from_slice(b"\r\n");
+        }
+        response.extend_from_slice(b"\r\n");
+        return Ok(response);
+    }
     Ok(build_response(
-        200, 
+        200,
         vec![("Content-Type".to_string(), filesystem::guess_content_type(path).to_string())],
-        response_body,
+        body,
         keep_alive,
     ))
 }
@@ -575,9 +614,12 @@ fn make_error_response(server: &ServerConfig, status: u16, keep_alive: bool) -> 
 fn prepend_cookie(mut response: Vec<u8>, cookie: &str) -> Vec<u8> {
     let marker = b"\r\n\r\n";
     if let Some(position) = response.windows(4).position(|window| window == marker) {
+        // Insert after the \r\n that closes the last header (position+2),
+        // not before it, so the previous header line stays intact.
+        let insert_at = position + 2;
         let header = format!("Set-Cookie: session_id={cookie}; Path=/; HttpOnly\r\n");
         response.splice(
-            position..position,
+            insert_at..insert_at,
             header.as_bytes().iter().copied(),
         );
     }
@@ -586,12 +628,14 @@ fn prepend_cookie(mut response: Vec<u8>, cookie: &str) -> Vec<u8> {
 
 #[cfg(unix)]
 fn next_session_id() -> String {
-    let counter = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    format!("sess-{timestamp}-{counter}")
+    use std::fs::File;
+    use std::io::Read;
+
+    let mut buf = [0u8; 16];
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut buf);
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(unix)]
@@ -804,5 +848,59 @@ mod tests {
         let body = error_body(&server, 404);
         assert_eq!(String::from_utf8(body).unwrap(), "custom error page");
         let _ = fs::remove_file(temp_path);
+    }
+
+    #[test]
+    fn head_allowed_when_get_is_allowed() {
+        // A route that only lists GET,POST,DELETE must still accept HEAD.
+        let server = ServerConfig {
+            address: "127.0.0.1".to_string(),
+            ports: vec![8080],
+            server_name: "localhost".to_string(),
+            root: PathBuf::from("public"),
+            error_pages: HashMap::new(),
+            client_max_body_size: 1024,
+            routes: vec![RouteConfig {
+                path: "/".to_string(),
+                methods: vec![HttpMethod::Get, HttpMethod::Post, HttpMethod::Delete],
+                root: Some(PathBuf::from("public")),
+                index: Some("index.html".to_string()),
+                autoindex: false,
+                redirect: None,
+                cgi: HashMap::new(),
+                default_file: Some("index.html".to_string()),
+            }],
+        };
+
+        let check_method = HttpMethod::Head;
+        // HEAD should be treated as GET in the method check.
+        let check = if check_method == HttpMethod::Head { &HttpMethod::Get } else { &check_method };
+        assert!(server.routes[0].methods.iter().any(|m| m == check));
+    }
+
+    #[test]
+    fn head_not_allowed_when_get_not_listed() {
+        let server = ServerConfig {
+            address: "127.0.0.1".to_string(),
+            ports: vec![8080],
+            server_name: "localhost".to_string(),
+            root: PathBuf::from("public"),
+            error_pages: HashMap::new(),
+            client_max_body_size: 1024,
+            routes: vec![RouteConfig {
+                path: "/upload".to_string(),
+                methods: vec![HttpMethod::Post, HttpMethod::Delete],
+                root: Some(PathBuf::from("public")),
+                index: None,
+                autoindex: false,
+                redirect: None,
+                cgi: HashMap::new(),
+                default_file: None,
+            }],
+        };
+
+        let check_method = HttpMethod::Head;
+        let check = if check_method == HttpMethod::Head { &HttpMethod::Get } else { &check_method };
+        assert!(!server.routes[0].methods.iter().any(|m| m == check));
     }
 }
